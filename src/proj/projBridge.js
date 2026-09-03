@@ -6,7 +6,7 @@
 class WorkerBridge {
     static current_script_url = typeof document !== 'undefined' ? document.currentScript.src : ''; // just for browser
 
-    constructor(worker_path, wasm_dir) {
+    constructor(worker_path, wasm_dir, opts) {
         this.pending_requests = new Map();
         this.wasm_dir = wasm_dir;
         this.next_correlation_id = 1;
@@ -16,7 +16,11 @@ class WorkerBridge {
             // Node.js Worker Setup
             worker_path = worker_path ?? `${__dirname}/projWorker.js`;
             const { Worker } = require('node:worker_threads');
-            this.worker = new Worker(worker_path);
+            this.worker = new Worker(worker_path, {
+                workerData: {
+                    polyfillPath: opts?.polyfillPath,
+                },
+            });
             this.worker.on('message', (data) => this._handle_message({ data }));
         } else {
             // Browser Web Worker Setup

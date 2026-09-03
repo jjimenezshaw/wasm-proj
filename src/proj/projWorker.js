@@ -9,7 +9,15 @@ let next_transformer_id = 1;
 
 let node_parentPort;
 if (is_node) {
-    node_parentPort = require('node:worker_threads').parentPort;
+    const node_workerThreads = require('node:worker_threads');
+    node_parentPort = node_workerThreads.parentPort;
+    const node_workerData = node_workerThreads.workerData;
+
+    const polyfillPath = node_workerData?.polyfillPath ?? '';
+    if (polyfillPath.length > 0) {
+        console.log(`loading ${polyfillPath}`);
+        require(polyfillPath);
+    }
 }
 
 const g_object_registry = new Map();

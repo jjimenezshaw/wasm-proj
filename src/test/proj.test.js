@@ -433,7 +433,9 @@ describe('worker', async (t) => {
     let bridge;
 
     before(async () => {
-        bridge = new WorkerBridge();
+        const xhr = `${__dirname}/xhr-polyfill.js`;
+        bridge = new WorkerBridge(undefined, undefined, { polyfillPath: xhr });
+        //bridge = new WorkerBridge();
         // Create the entry point proxy
         proj = await bridge.create_main_proxy();
         let status = await bridge.get_status();
@@ -472,16 +474,24 @@ describe('worker', async (t) => {
 
     it('transform', async (t) => {
         await t.test('simple', async (t) => {
-            const tr = await proj.create_transformer_from_crs({ source_crs: 'EPSG:4258', target_crs: 'EPSG:2056' });
+            console.log('pre create *************');
+            const tr = await proj.create_transformer_from_crs({
+                source_crs: 'EPSG:4258',
+                target_crs: 'EPSG:2056+5729',
+                use_network: true,
+                promote_to_3D: true,
+            });
+            console.log('pre transform *************');
             const p = await tr.transform({
                 points: [
                     [47, 8],
                     [47, 8, 1189],
                 ],
             });
+            console.log('++++++++++++', p[1], '******************');
             assert.equal(p.length, 2);
             assert.ok(similar_array(p[0], [2642695.4201556733, 1205590.5221826336], 1e-4));
-            assert.ok(similar_array(p[1], [2642695.405662641, 1205590.4946125143, 1189], 1e-4));
+            assert.ok(similar_array(p[1], [2642695.405662641, 1205590.4946125143, 1140.1111], 1e-4));
             await tr.dispose();
         });
     });
