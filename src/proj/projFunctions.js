@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+const { type } = require('node:os');
+
 /** Small internal class to help to manage memory.
  * It is kind of a manual garbage collector, designed to work in a function that uses wasm calls and objects.
  * It has methods to deal with the proj_destroy function, and with usual wasm malloc and free.
@@ -184,10 +186,11 @@ function struct_ptr_to_dict(proj, struct_ptr, params) {
  * It must be created with the methods in class Proj.
  */
 class Transformer {
-    constructor(proj, ctx, P) {
+    constructor(proj, ctx, P, opts) {
         this.proj = proj;
         this.ctx = ctx;
         this.P = P;
+        this.opts = opts;
         const use_network = this.proj._proj_context_is_network_enabled(this.ctx);
         const is_worker = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope;
         if (use_network && !is_worker) {
@@ -202,7 +205,9 @@ class Transformer {
     dispose() {
         this.proj._proj_destroy(this.P);
         this.P = undefined;
-        this.proj._proj_destroy(this.ctx);
+        if (this.opts.destroy_ctx) {
+            this.proj._proj_destroy(this.ctx);
+        }
         this.ctx = undefined;
         this.proj = undefined;
     }
@@ -358,6 +363,13 @@ class Proj {
     static PJ_TYPE_OTHER_COORDINATE_OPERATION = 24;
     static PJ_TYPE_DERIVED_PROJECTED_CRS = 28;
 
+    static PJ_WKT2_2015 = 0;
+    static PJ_WKT2_2015_SIMPLIFIED = 1;
+    static PJ_WKT2_2019 = 2;
+    static PJ_WKT2_2019_SIMPLIFIED = 3;
+    static PJ_WKT1_GDAL = 4;
+    static PJ_WKT1_ESRI = 5;
+
     /** Created the Proj object */
     constructor() {
         this.proj;
@@ -403,7 +415,11 @@ class Proj {
                         typeof process !== 'undefined' && process.versions !== null && process.versions.node !== null;
                     if (is_node) {
                         const path = require('node:path');
-                        return path.join(__dirname, 'wasm', fileName);
+                        if (wasm_dir) {
+                            return path.join(wasm_dir, fileName);
+                        } else {
+                            return path.join(__dirname, 'wasm', fileName);
+                        }
                     } else {
                         const is_worker = typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope;
                         if (wasm_dir) {
@@ -691,6 +707,37 @@ class Proj {
     }
 
     /**
+     * Converts a defition to WKT
+     * @example
+     * as_wkt({input: 'EPSG:4326'})
+     *
+     * @param {Object} args
+     * @param {string} args.input
+     * @param {number} args.wkt_type
+     * @param {options} options from https://proj.org//development/reference/functions.html#c.proj_as_wkt
+     * @returns {string}
+     */
+    as_wkt(args) {
+        if (!args?.input?.length) {
+            throw Error(`args.input is mandatory.`);
+        }
+        if (args.options && !Array.isArray(args.options)) {
+            throw Error(`args.options must be an array.`);
+        }
+
+        const keep = new Keeper(this.proj);
+        try {
+            const input = keep.string(args?.input);
+            const P_input = keep.call('_proj_create', this.ctx, input);
+            const options_array_ptr = args.options ? keep.multi_string_options(args.options) : 0;
+            const wkt = this.proj._proj_as_wkt(this.ctx, P_input, args.wkt_type, options_array_ptr);
+            return this.proj.UTF8ToString(wkt);
+        } finally {
+            keep.clean();
+        }
+    }
+
+    /**
      * Creates a coordinate transformer from CRS definition
      * @example
      * create_transformer_from_crs({source_crs: 'EPSG:4326', target_crs: 'EPSG:2056'})
@@ -702,6 +749,7 @@ class Proj {
      * @param {boolean} [args.promote_to_3D] - Use 3D transformations even for 2D systems
      * @param {boolean} [args.use_network] - use network when grid files are needed. Must run in a Web Worker
      * @param {boolean} [args.always_xy] - use lon-lat and easting-northing for input and output, regardless the CRS definitions.
+     * @param {boolean} [args.clone_ctx] - clone the context for the Transformer. Otherwise shares the common one.
      * @returns {Transformer}
      */
     create_transformer_from_crs(args) {
@@ -746,13 +794,13 @@ class Proj {
             P_src = process_epoch(P_src, args?.source_epoch, args?.source_crs);
             P_tgt = process_epoch(P_tgt, args?.target_epoch, args?.target_crs);
 
-            const ctx = this.proj._proj_context_clone(this.ctx);
+            const ctx = args.clone_ctx ? this.proj._proj_context_clone(this.ctx) : this.ctx;
             this.proj._proj_context_set_enable_network(ctx, args.use_network);
             // In case of use_network, force "only best", to not provide a wrong result if there is a network problem
             const options_array_ptr = args.use_network ? keep.multi_string_options(['ONLY_BEST=YES']) : 0;
             let P = this.proj._proj_create_crs_to_crs_from_pj(ctx, P_src, P_tgt, area, options_array_ptr);
             if (P === 0) {
-                this.proj._proj_destroy(ctx);
+                if (args.clone_ctx) this.proj._proj_destroy(ctx);
                 throw new Error('proj_create_crs_to_crs_from_pj returned NULL.');
             }
             if (args.always_xy) {
@@ -760,12 +808,12 @@ class Proj {
                 this.proj._proj_destroy(P);
                 P = Q;
                 if (P === 0) {
-                    this.proj._proj_destroy(ctx);
+                    if (args.clone_ctx) this.proj._proj_destroy(ctx);
                     throw new Error('proj_normalize_for_visualization returned NULL.');
                 }
             }
             // the ownership of P and ctx is transfered to the transformer
-            const tr = new Transformer(this.proj, ctx, P);
+            const tr = new Transformer(this.proj, ctx, P, { destroy_ctx: args.clone_ctx });
             return tr;
         } finally {
             keep.clean();
@@ -777,6 +825,7 @@ class Proj {
      * @param {Object} args
      * @param {string} args.pipeline
      * @param {boolean} [args.use_network] - use network when grid files are needed. Must run in a Web Worker
+     * @param {boolean} [args.clone_ctx] - use network when grid files are needed. Must run in a Web Worker
      * @returns {Transformer}
      */
     create_transformer_from_pipeline(args) {
@@ -789,15 +838,15 @@ class Proj {
         const keep = new Keeper(this.proj);
         try {
             const pipeline = keep.string(args?.pipeline);
-            const ctx = this.proj._proj_context_clone(this.ctx);
+            const ctx = args.clone_ctx ? this.proj._proj_context_clone(this.ctx) : this.ctx;
             this.proj._proj_context_set_enable_network(ctx, args.use_network ? 1 : 0);
             const P = this.proj._proj_create(ctx, pipeline);
             if (P === 0) {
-                this.proj._proj_destroy(ctx);
+                if (args.clone_ctx) this.proj._proj_destroy(ctx);
                 throw new Error('proj_create returned NULL.');
             }
             // the ownership of P and ctx is transfered to the transformer
-            const tr = new Transformer(this.proj, ctx, P);
+            const tr = new Transformer(this.proj, ctx, P, { destroy_ctx: args.clone_ctx });
             return tr;
         } finally {
             keep.clean();
@@ -974,8 +1023,7 @@ class Proj {
             } else {
                 throw Error(`Unsupported type ${type} to extract the geographic system`);
             }
-            const PJ_WKT2_2019 = 2;
-            const wkt2 = this.proj._proj_as_wkt(this.ctx, P_ref, PJ_WKT2_2019, 0);
+            const wkt2 = this.proj._proj_as_wkt(this.ctx, P_ref, Proj.PJ_WKT2_2019, 0);
             const out = this.proj.UTF8ToString(wkt2);
             return out;
         } finally {
